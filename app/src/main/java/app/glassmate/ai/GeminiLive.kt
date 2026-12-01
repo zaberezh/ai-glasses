@@ -16,10 +16,15 @@ import app.glassmate.Core
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -31,6 +36,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -48,6 +54,9 @@ object GeminiLive {
     val state = MutableStateFlow("")
 
     private const val HOST = "https://generativelanguage.googleapis.com"
+    private const val TAKE_PHOTO = "take_photo"
+    private const val TAKING_PHOTO = "Фотографирую…"
+    private const val LISTENING = "Слушаю и смотрю"
     private const val WS =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
@@ -60,6 +69,9 @@ object GeminiLive {
     @Volatile private var ready: CompletableDeferred<Unit>? = null
     @Volatile private var resumeHandle: String? = null
     @Volatile private var stopping = false
+    @Volatile private var socketTools: Job? = null
+    // Обе команды используют одну камеру, включая ожидание JPEG для ИИ-кадра.
+    private val camera = Mutex()
     private var jobs = ArrayList<Job>()
     private var player: AudioTrack? = null
     private var sco = false
@@ -90,7 +102,7 @@ object GeminiLive {
                 startPlayer()
                 jobs += Core.scope.launch(Dispatchers.IO) { micLoop() }
                 jobs += Core.scope.launch { frameLoop() }
-                state.value = "Слушаю и смотрю"
+                state.compareAndSet("Подключение…", LISTENING)
                 Core.addChat(Core.ChatItem(false, "🔴 Live-режим включён. Говорите — я слышу и вижу через очки."))
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // остановлено пользователем во время подключения — это не ошибка
@@ -105,6 +117,8 @@ object GeminiLive {
     fun stop() {
         if (stopping) return
         stopping = true
+        socketTools?.cancel()
+        socketTools = null
         jobs.forEach { it.cancel() }
         jobs.clear()
         runCatching { ws?.close(1000, "bye") }
@@ -161,17 +175,23 @@ object GeminiLive {
         val s = Core.settings
         val r = CompletableDeferred<Unit>()
         ready = r
+        val tools = SupervisorJob(Core.scope.coroutineContext[Job])
+        socketTools = tools
+        val pendingCalls = ConcurrentHashMap.newKeySet<String>()
         val req = Request.Builder().url(WS).header("x-goog-api-key", s.geminiKey).build()
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send(setupMessage(model).toString())
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) = handle(text)
+            override fun onMessage(webSocket: WebSocket, text: String) =
+                handle(webSocket, text, tools, pendingCalls)
 
-            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) = handle(bytes.utf8())
+            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) =
+                handle(webSocket, bytes.utf8(), tools, pendingCalls)
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                tools.cancel()
                 val body = runCatching { response?.body?.string() }.getOrNull()
                 Core.log("Live: обрыв связи — ${t.message} ${body?.take(200) ?: ""}")
                 r.completeExceptionally(IOException(t.message ?: "ошибка соединения"))
@@ -179,6 +199,7 @@ object GeminiLive {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                tools.cancel()
                 Core.log("Live: соединение закрыто ($code) $reason")
                 r.completeExceptionally(IOException("сервер закрыл соединение: $code $reason"))
                 if (webSocket === ws) reconnect(model)
@@ -196,7 +217,7 @@ object GeminiLive {
             delay(500)
             try {
                 connect(model)
-                state.value = "Слушаю и смотрю"
+                state.compareAndSet("Переподключение…", LISTENING)
             } catch (e: Exception) {
                 Core.log("Live: не удалось переподключиться — ${e.message}")
                 Core.addChat(Core.ChatItem(false, "⚠ Live: связь потеряна (${e.message})"))
@@ -216,6 +237,12 @@ object GeminiLive {
                 .put("responseModalities", JSONArray().put("AUDIO"))
                 .put("speechConfig", JSONObject().put("voiceConfig", JSONObject()
                     .put("prebuiltVoiceConfig", JSONObject().put("voiceName", s.geminiVoice)))))
+            .put("tools", JSONArray().put(JSONObject()
+                .put("functionDeclarations", JSONArray().put(JSONObject()
+                    .put("name", TAKE_PHOTO)
+                    .put("description", "Сделать фото камерой очков и сохранить его в памяти очков. " +
+                        "Вызывай только по явной просьбе пользователя сделать или сохранить фото. " +
+                        "Сообщи пользователю результат. Подтверждай сохранение только при status=ok.")))))
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
@@ -225,7 +252,8 @@ object GeminiLive {
         return JSONObject().put("setup", setup)
     }
 
-    private fun handle(text: String) {
+    private fun handle(socket: WebSocket, text: String, tools: Job, pendingCalls: MutableSet<String>) {
+        if (stopping || socket !== ws) return
         val m = runCatching { JSONObject(text) }.getOrNull() ?: return
         if (m.has("setupComplete")) {
             ready?.complete(Unit)
@@ -236,6 +264,12 @@ object GeminiLive {
         }
         m.optJSONObject("goAway")?.let { Core.log("Live: сервер скоро закроет сессию (${it.optString("timeLeft")})") }
         m.optJSONObject("error")?.let { Core.log("Live: ошибка ${it.optString("message")}") }
+        m.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
+            for (i in 0 until ids.length()) pendingCalls.remove(ids.optString(i))
+        }
+        m.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            handleTools(socket, tools, pendingCalls, calls)
+        }
         val sc = m.optJSONObject("serverContent") ?: return
 
         sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotEmpty() }?.let {
@@ -254,7 +288,7 @@ object GeminiLive {
         if (sc.optBoolean("interrupted")) {
             // пользователь перебил — сразу замолкаем
             player?.let { p -> runCatching { p.pause(); p.flush(); p.play() } }
-            state.value = "Слушаю и смотрю"
+            state.value = LISTENING
         }
         sc.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
             for (i in 0 until parts.length()) {
@@ -267,8 +301,69 @@ object GeminiLive {
         }
         if (sc.optBoolean("turnComplete")) {
             flushTurn()
-            state.value = "Слушаю и смотрю"
+            state.value = LISTENING
         }
+    }
+
+    private fun handleTools(
+        socket: WebSocket,
+        tools: Job,
+        pendingCalls: MutableSet<String>,
+        calls: JSONArray
+    ) {
+        val requests = (0 until calls.length()).mapNotNull { i ->
+            val call = calls.optJSONObject(i) ?: return@mapNotNull null
+            val id = call.optString("id")
+            if (id.isBlank() || !pendingCalls.add(id)) return@mapNotNull null
+            id to call.optString("name")
+        }
+        if (requests.isEmpty()) return
+
+        Core.scope.launch(tools) {
+            val responses = JSONArray()
+            val results = ArrayList<Pair<String, JSONObject>>()
+            for ((id, name) in requests) {
+                if (id !in pendingCalls) continue
+                val result = if (name == TAKE_PHOTO) {
+                    camera.withLock {
+                        if (id !in pendingCalls || socket !== ws) null else takePhoto(socket)
+                    }
+                } else {
+                    JSONObject().put("status", "error").put("message", "Неизвестный инструмент")
+                }
+                if (result != null) {
+                    results += id to JSONObject().put("id", id).put("name", name).put("response", result)
+                }
+            }
+            for ((id, response) in results) {
+                if (pendingCalls.remove(id)) responses.put(response)
+            }
+            if (responses.length() == 0 || socket !== ws) return@launch
+            val message = JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses))
+            if (!socket.send(message.toString())) Core.log("Live: не удалось отправить результат инструмента")
+        }
+    }
+
+    private suspend fun takePhoto(socket: WebSocket): JSONObject {
+        val glasses = Core.glasses ?: return JSONObject()
+            .put("status", "error").put("message", "Очки не подключены")
+        Core.log("Live: модель просит фото")
+        state.value = TAKING_PHOTO
+        val (status, message) = try {
+            when (val code = glasses.takePhoto()) {
+                0 -> "ok" to "Фото сохранено в памяти очков"
+                null -> "unconfirmed" to "Очки не ответили, сохранение фото не подтверждено"
+                else -> "error" to "Очки отклонили команду съёмки (код $code)"
+            }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Core.log("Live: ошибка съёмки — ${e.message}")
+            "error" to "Не удалось сделать фото"
+        } finally {
+            if (!stopping && socket === ws) state.compareAndSet(TAKING_PHOTO, LISTENING)
+        }
+        Core.log("Live: $message")
+        return JSONObject().put("status", status).put("message", message)
     }
 
     private fun flushTurn() {
@@ -353,7 +448,14 @@ object GeminiLive {
                 continue
             }
             val t0 = SystemClock.elapsedRealtime()
-            val raw = runCatching { g.captureAiPhoto(timeoutMs = 15000) }.getOrNull()
+            val raw = camera.withLock {
+                try {
+                    g.captureAiPhoto(timeoutMs = 15000)
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+            }
             if (raw == null) {
                 fails++
                 if (fails == 3) Core.log("Live: кадры с очков не приходят")
